@@ -1961,16 +1961,130 @@ var _upper = function(char_code) {
     }
 }
 
-function $UnicodeEncodeError(encoding, code_point, position, reason) {
-    $B.RAISE(_b_.UnicodeEncodeError, "'" + encoding +
-        "' codec can't encode character " + _b_.hex(code_point) +
-        " in position " + position +
-        (reason ? ": " + reason : ""))
+function encode_error(encoding, s, start, end, reason) {
+    let exc = _b_.UnicodeEncodeError.tp_new(_b_.UnicodeEncodeError)
+    _b_.UnicodeEncodeError.tp_init(exc, encoding, s, start, end, reason)
+    return exc
 }
 
-function _hex(_int) {
-    var h = _int.toString(16)
-    return '0x' + '0'.repeat(2 - h.length) + h
+function handle_encode_error(encoding, s, chars, start, end, reason, errors) {
+    // Apply the error handler to the characters of s between start and end,
+    // which can't be encoded.
+    // Return a string to encode in place of these characters, or a Javascript
+    // array of bytes
+    let codepoints = chars.slice(start, end).map(char => char.codePointAt(0))
+    switch (errors) {
+        case 'ignore':
+            return ''
+        case 'replace':
+            return '?'.repeat(end - start)
+        case 'xmlcharrefreplace':
+            return codepoints.map(cp => `&#${cp};`).join('')
+        case 'backslashreplace':
+            return codepoints.map(cp => {
+                let hex = cp.toString(16)
+                return cp < 0x100 ? '\\x' + hex.padStart(2, '0') :
+                    cp < 0x10000 ? '\\u' + hex.padStart(4, '0') :
+                    '\\U' + hex.padStart(8, '0')
+            }).join('')
+        case 'surrogateescape': {
+            let invalid = codepoints.findIndex(cp => cp < 0xdc80 || cp > 0xdcff)
+            if (invalid == -1) {
+                return codepoints.map(cp => cp - 0xdc00)
+            }
+            if (encoding != 'charmap') {
+                start += invalid
+            }
+            break
+        }
+        case 'strict':
+        case 'surrogatepass': // only supported by utf-8
+            break
+        default:
+            $B.RAISE(_b_.LookupError,
+                `unknown error handler name '${errors}'`)
+    }
+    throw encode_error(encoding, s, start, end, reason)
+}
+
+function encode_chars(s, encoding, errors, reason, encode_char) {
+    // Encode the string s with the function encode_char, that takes a code
+    // point and returns a Javascript array of bytes, or undefined if it can't
+    // be encoded
+    let chars = Array.from(s),
+        res = [],
+        pos = 0
+    while (pos < chars.length) {
+        let bytes = encode_char(chars[pos].codePointAt(0))
+        if (bytes !== undefined) {
+            res.push(...bytes)
+            pos++
+            continue
+        }
+        // the error handler is applied to all the consecutive characters that
+        // can't be encoded
+        let start = pos++
+        while (pos < chars.length &&
+                encode_char(chars[pos].codePointAt(0)) === undefined) {
+            pos++
+        }
+        let replacement = handle_encode_error(encoding, s, chars, start, pos,
+            reason, errors)
+        if (typeof replacement == 'string') {
+            for (let char of replacement) {
+                bytes = encode_char(char.codePointAt(0))
+                if (bytes === undefined) {
+                    throw encode_error(encoding, s, start, pos, reason)
+                }
+                res.push(...bytes)
+            }
+        } else {
+            res.push(...replacement)
+        }
+    }
+    return res
+}
+
+function encode_up_to(s, max, encoding, errors) {
+    // for the encodings where the first code points, up to max, are encoded
+    // by one byte with the same value
+    let res = []
+    for (let i = 0, len = s.length; i < len; i++) {
+        let cp = s.charCodeAt(i)
+        if (cp > max) {
+            return encode_chars(s, encoding, errors,
+                `ordinal not in range(${max + 1})`,
+                cp => cp <= max ? [cp] : undefined)
+        }
+        res.push(cp)
+    }
+    return res
+}
+
+$B.charmap_encode = function(s, errors, get_code) {
+    // Called by codecs.charmap_encode()
+    // get_code returns the byte for a code point, or None
+    return fast_bytes(encode_chars(s, 'charmap', errors,
+        'character maps to <undefined>',
+        function(cp) {
+            let code = get_code(cp)
+            return typeof code == 'number' ? [code] : undefined
+        }))
+}
+
+function utf_8_bytes(cp) {
+    if (cp <= 0x7f) {
+        return [cp]
+    } else if (cp <= 0x7ff) {
+        return [0xc0 + (cp >> 6), 0x80 + (cp & 0x3f)]
+    } else if (cp >= 0xd800 && cp <= 0xdfff) {
+        return undefined // lone surrogate
+    } else if (cp <= 0xffff) {
+        return [0xe0 + (cp >> 12), 0x80 + ((cp >> 6) & 0x3f),
+            0x80 + (cp & 0x3f)]
+    }
+    return [0xf0 + (cp >> 18), 0x80 + ((cp >> 12) & 0x3f),
+        0x80 + ((cp >> 6) & 0x3f), 0x80 + (cp & 0x3f)]
 }
 
 var aliases = {
@@ -2368,6 +2482,10 @@ var decode = $B.decode = function(obj, encoding, errors) {
                       // ignore
                   } else if (errors == "backslashreplace") {
                       s += '\\x' + cp.toString(16)
+                  } else if (errors == "replace") {
+                      s += '\ufffd'
+                  } else if (errors == "surrogateescape") {
+                      s += String.fromCharCode(0xdc00 + cp)
                   } else {
                       throw decode_error(obj, enc, i, i + 1,
                           'ordinal not in range(128)')
@@ -2382,15 +2500,7 @@ var decode = $B.decode = function(obj, encoding, errors) {
               console.log('error in load decoder', enc, err)
               $B.RAISE(_b_.LookupError, "unknown encoding: " + enc)
           }
-          var decoded = $B.$call(to_unicode[enc], obj)[0]
-          for (let i = 0, len = decoded.length; i < len; i++) {
-              if (decoded.codePointAt(i) == 0xfffe) {
-                  $B.RAISE(_b_.UnicodeDecodeError, "'charmap' codec " +
-                      `can't decode byte ${_hex(b[i])} in position ${i}: ` +
-                      "character maps to <undefined>")
-              }
-          }
-          return decoded
+          return $B.$call(to_unicode[enc], obj, errors)[0]
     }
     return s
 }
@@ -2429,17 +2539,11 @@ var encode = $B.encode = function() {
                 }
                 break
             }
-            if (errors == 'strict') {
-                // TextEncoder yields U+FFFD for a lone surrogate; CPython raises.
-                // A valid pair is consumed by the first alternative, so group 1
-                // captures only a lone surrogate.
-                var m, re = /[\ud800-\udbff][\udc00-\udfff]|([\ud800-\udfff])/g
-                while (m = re.exec(s)) {
-                    if (m[1]) {
-                        $UnicodeEncodeError(encoding, m[1].charCodeAt(0),
-                            m.index, "surrogates not allowed")
-                    }
-                }
+            // TextEncoder yields U+FFFD for a lone surrogate, so it can't be
+            // used if there is one
+            if (/\p{Surrogate}/u.test(s)) {
+                return fast_bytes(encode_chars(s, 'utf-8', errors,
+                    'surrogates not allowed', utf_8_bytes))
             }
             if (globalThis.TextEncoder) {
                 var encoder = new TextEncoder('utf-8', {fatal: true})
@@ -2520,38 +2624,9 @@ var encode = $B.encode = function() {
         case "8859":
         case "cp819":
         case "windows1252":
-            for (let i = 0, len = s.length; i < len; i++) {
-                let cp = s.charCodeAt(i) // code point
-                if (cp <= 255) {
-                    t[pos++] = cp
-                } else if (errors != "ignore") {
-                    $UnicodeEncodeError(encoding, i)
-                }
-            }
-            break
+            return fast_bytes(encode_up_to(s, 255, 'latin-1', errors))
         case "ascii":
-          for (let i = 0, len = _b_.str.mp_length(s); i < len; i++) {
-              let cp = s.charCodeAt(i), // code point
-                  char = _b_.str.mp_subscript(s, i)
-              if (cp <= 127) {
-                  t[pos++] = cp
-              } else if (errors == "backslashreplace") {
-                  let hex = _b_.hex(_b_.ord(char))
-                  if (hex.length < 5) {
-                      hex = '\\x' + '0'.repeat(4 - hex.length) + hex.substr(2)
-                  } else if (hex.length < 7) {
-                      hex = '\\u' + '0'.repeat(6 - hex.length) + hex.substr(2)
-                  } else {
-                      hex = '\\U' + '0'.repeat(10 - hex.length) + hex.substr(2)
-                  }
-                  for (let char of hex) {
-                      t[pos++] = char.charCodeAt(0)
-                  }
-              } else if (errors !== 'ignore') {
-                  $UnicodeEncodeError(encoding, i)
-              }
-          }
-          break
+            return fast_bytes(encode_up_to(s, 127, 'ascii', errors))
         case "unicode_escape":
           var escapes = {'\\': '\\\\', '\n': '\\n', '\r': '\\r', '\t': '\\t'}
           for (let char of s) {
@@ -2596,7 +2671,7 @@ var encode = $B.encode = function() {
             } catch (err) {
                 $B.RAISE(_b_.LookupError, "unknown encoding: " + encoding)
             }
-            return $B.$call(from_unicode[enc], s)[0]
+            return $B.$call(from_unicode[enc], s, errors)[0]
     }
     return fast_bytes(t)
 }
