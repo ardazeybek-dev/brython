@@ -64,7 +64,7 @@ function check_buffer_or_int(arg) {
     if (! $B.is_int(arg) && ! is_bytes_like(arg)) {
         $B.RAISE(_b_.TypeError,
             `argument should be integer or bytes-like object, ` +
-            `not '${$B.class_name(sub)}'`
+            `not '${$B.class_name(arg)}'`
         )
     }
 }
@@ -593,12 +593,14 @@ function istitle(self) {
         current_char_is_letter = false,
         prev_char_was_letter = false,
         is_uppercase = false,
-        is_lowercase = false
+        is_lowercase = false,
+        has_letter = false
 
     for (var i = 0; i < len; ++i) {
         is_lowercase = src[i] > 96 && src[i] < 123
         is_uppercase = src[i] > 64 && src[i] < 91
         current_char_is_letter = is_lowercase || is_uppercase
+        has_letter = has_letter || current_char_is_letter
 
         if(current_char_is_letter &&
                 (prev_char_was_letter && is_uppercase) ||
@@ -608,7 +610,7 @@ function istitle(self) {
         prev_char_was_letter = current_char_is_letter
     }
 
-    return true
+    return has_letter
 }
 
 function isupper(self) {
@@ -698,10 +700,11 @@ function maketrans() {
 }
 
 function strip(self, cars, lr) {
-    if ($B.$isinstance(cars, bytes)) {
-        cars = cars.source
+    if (cars === _b_.None) {
+        cars = ws_cars
     } else if (cars !== ws_cars) {
-        $B.RAISE(_b_.TypeError, "Type str doesn't support the buffer API")
+        check_buffer(cars)
+        cars = get_list_from_bytes_like(cars)
     }
     switch (lr) {
         case 'l':
@@ -766,6 +769,14 @@ function partition() {
     var len = sep.source.length,
         src = self.source,
         i = bytes_funcs.find(self, sep)
+
+    if (len == 0) {
+        $B.RAISE(_b_.ValueError, 'empty separator')
+    }
+    if (i == -1) {
+        // not found: the 2 empty objects come last
+        i = src.length
+    }
 
     return _b_.tuple.$factory([
         this.$factory(src.slice(0, i)),
@@ -835,6 +846,20 @@ function replace() {
     check_buffer($.old)
     check_buffer($.new)
 
+    if (old.source.length == 0) {
+        // insert before each byte, then at the end
+        count = $.count >= 0 ? $.count : len + 1
+        for (let i = 0; i <= len; i++) {
+            if (i < count) {
+                res.push(...$new.source)
+            }
+            if (i < len) {
+                res.push(src[i])
+            }
+        }
+        return this.$factory(res)
+    }
+
     for (var i = 0; i < len; i++) {
         if (bytes_funcs.startswith(self, old, i) && count) {
             for (var j = 0; j < $new.source.length; j++) {
@@ -878,6 +903,14 @@ function rpartition() {
     var len = sep.source.length,
         src = self.source,
         i = bytes_funcs.rfind(self, sep)
+
+    if (len == 0) {
+        $B.RAISE(_b_.ValueError, 'empty separator')
+    }
+    if (i == -1) {
+        // not found: the 2 empty objects come first
+        i = len = 0
+    }
 
     return _b_.tuple.$factory([
         this.$factory(src.slice(0, i)),
@@ -1110,13 +1143,19 @@ function translate() {
     }
     var res = [],
         pos = 0
-    if ($B.$isinstance(table, [bytes, bytearray]) && table.source.length == 256) {
-       for (var i = 0, len = self.source.length; i < len; i++) {
-           if (_delete.indexOf(self.source[i]) > -1) {
-               continue
-           }
-           res[pos++] = table.source[self.source[i]]
-       }
+    if (table !== _b_.None) {
+        check_buffer(table)
+        table = get_list_from_bytes_like(table)
+        if (table.length != 256) {
+            $B.RAISE(_b_.ValueError,
+                'translation table must be 256 characters long')
+        }
+    }
+    for (let byte of self.source) {
+        if (! _delete.includes(byte)) {
+            // the bytes are only deleted if table is None
+            res[pos++] = table === _b_.None ? byte : table[byte]
+        }
     }
     return cls.$factory(res)
 }
@@ -1747,6 +1786,9 @@ function bytes_split_with_sep(cls, self, seps, maxsplit) {
     }
     if (self.source.length == 0) {
         return $B.$list([cls.$factory()])
+    }
+    if (maxsplit == 0) {
+        return $B.$list([cls.$factory(source)])
     }
     var acc = []
     var done = false
@@ -2661,7 +2703,7 @@ _b_.bytes.tp_repr = function(self) {
         var s = self.source[i]
         if (t[s] !== undefined) {
             res += t[s]
-        } else if (s < 32 || s >= 128) {
+        } else if (s < 32 || s >= 127) {
             var hx = s.toString(16)
             hx = (hx.length == 1 ? '0' : '') + hx
             res += '\\x' + hx
@@ -2746,8 +2788,7 @@ _b_.bytes.mp_subscript = function(self, arg) {
             if (stop >= start) {
                 return cls.$factory([])
             }
-            stop = Math.max(0, stop)
-            for (let i = start; i >= stop; i += step) {
+            for (let i = start; i > stop; i += step) {
                 res[pos++] = self.source[i]
             }
         }

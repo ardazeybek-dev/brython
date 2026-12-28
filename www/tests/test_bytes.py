@@ -416,4 +416,46 @@ it = iter(b'abcd')
 next(it)
 assert list(it) == [98, 99, 100] and list(it) == []
 
+for cls in bytes, bytearray:
+    b = cls(b'abcabc')
+
+    # a slice with a negative step doesn't include its stop
+    assert b[4:1:-1] == b'bac'
+    assert b[-1:-3:-1] == b'cb'
+    assert b[::-1] == b'cbacba'
+    assert b[3:0:-2] == b'ab'
+
+    # the separator is not found
+    assert b.partition(b'x') == (b'abcabc', b'', b'')
+    assert b.rpartition(b'x') == (b'', b'', b'abcabc')
+    assert b.partition(b'b') == (b'a', b'b', b'cabc')
+    assert b.rpartition(b'b') == (b'abca', b'b', b'c')
+    assert_raises(ValueError, b.partition, b'')
+    assert_raises(ValueError, b.rpartition, b'')
+
+    # translate() with no table, or an invalid one
+    assert b.translate(None, b'b') == b'acac'
+    assert b.translate(None) == b'abcabc'
+    assert b.translate(bytes(range(1, 256)) + b'x', b'c') == b'bcbc'
+    assert_raises(ValueError, b.translate, b'abc')
+
+    assert cls(b' a ').strip(None) == b'a'
+    assert cls(b' a ').lstrip(None) == b'a '
+    assert cls(b' a ').rstrip(None) == b' a'
+    assert b.strip(bytearray(b'ac')) == b'bcab'
+
+    assert b.split(b'b', 0) == [b'abcabc']
+    assert b.split(b'b', 1) == [b'a', b'cabc']
+
+    assert cls(b'abc').replace(b'', b'-') == b'-a-b-c-'
+    assert cls(b'abc').replace(b'', b'-', 2) == b'-a-bc'
+    assert cls().replace(b'', b'-') == b'-'
+
+    assert not cls(b'12').istitle()
+    assert not cls().istitle()
+    assert cls(b'A1 Bc').istitle()
+
+assert repr(b'a\x7f') == r"b'a\x7f'"
+assert_raises(TypeError, b'abc'.find, 'a')
+
 print('passed all tests...')
