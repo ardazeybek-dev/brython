@@ -262,12 +262,13 @@ function format_width(s, fmt) {
     if (fmt.width === undefined) {
         return {string: s}
     }
-    if (s.length >= fmt.width) {
+    let length = Array.from(s).length // in codepoints
+    if (length >= fmt.width) {
         return {string: s}
     }
     let fill = fmt.fill || " ",
         align = fmt.align || "<",
-        missing = fmt.width - s.length,
+        missing = fmt.width - length,
         fill_left = 0,
         fill_right = 0
     switch (align) {
@@ -287,31 +288,6 @@ function format_width(s, fmt) {
     return {
         string
     }
-}
-
-var format_sign = function(val, flags) {
-    switch (flags.sign) {
-        case '+':
-            // indicates that a sign should be used for both positive as well
-            // as negative numbers
-            return (val >= 0 || isNaN(val)) ? '+' : ''
-        case '-':
-            // indicates that a sign should be used only for negative numbers
-            // (this is the default behavior)
-            return ''
-        case ' ':
-            // indicates that a leading space should be used on positive
-            // numbers, and a minus sign on negative numbers
-            return (val >= 0 || isNaN(val)) ? ' ' : ''
-    }
-
-    if (flags.space) {
-        if (val >= 0) {
-            return " "
-        }
-    }
-
-    return ''
 }
 
 function to_ratio(value) {
@@ -512,62 +488,79 @@ $B.printf_format = function(s, type, args) {
     }
     return ret
 }
-var signed_hex_format = function(val, upper, flags) {
-    var ret
-    if (! $B.is_int(val)) {
-        $B.RAISE(_b_.TypeError,
-            `%X format: an integer is required, not ${$B.class_name(val)}`)
-    } else if ($B.$isinstance(val, _b_.bool)) {
-        val = val ? 1 : 0
-    }
 
-    ret = $B.int_value(val).toString(16)
-    ret = format_int_precision(ret, flags)
-    if (upper) {ret = ret.toUpperCase()}
-    if (flags.pad_char === "0") {
-        if (val < 0) {
-            ret = ret.substring(1)
-            ret = "-" + format_padding(ret, flags, true)
-        }
-        var sign = format_sign(val, flags)
-        if (sign !== "") {
-            ret = sign + format_padding(ret, flags, true)
-        }
+function mod_layout(flags) {
+    // Convert the conversion flags and the width of a printf-style format to
+    // the options used by format_width() and format_number()
+    let width = $B.int_value(flags.padding === undefined ? 0 :
+            typeof flags.padding == 'string' ? parseInt(flags.padding) :
+            flags.padding),
+        left = flags.left || width < 0, // negative if passed for *
+        zero = flags.pad_char == '0' && ! left
+    return {
+        width: Number(width < 0 ? -width : width),
+        fill: zero ? '0' : ' ',
+        align: left ? '<' : zero ? '=' : '>'
     }
-
-    if (flags.alternate) {
-        if (ret.charAt(0) === "-") {
-            if (upper) {ret = "-0X" + ret.slice(1)} else {ret = "-0x" + ret.slice(1)}
-        } else {
-            if (upper) {ret = "0X" + ret} else {ret = "0x" + ret}
-        }
-    }
-    return format_padding(format_sign(val, flags) + ret, flags)
 }
 
-var octal_format = function(val, flags) {
-    number_check(val, flags)
-    var ret
+function mod_precision(flags, default_value) {
+    if (flags.precision === undefined) {
+        return default_value
+    }
+    // a negative value passed for * is the same as 0
+    let precision = Math.max(0, parseInt(flags.precision))
+    if (precision > max_precision) {
+        $B.RAISE(_b_.OverflowError, 'precision too large')
+    }
+    return precision
+}
 
-    ret = $B.int_value(val).toString(8)
+function mod_sign(is_neg, flags) {
+    return is_neg ? '-' : flags.sign ? '+' : flags.space ? ' ' : ''
+}
 
-    ret = format_int_precision(ret, flags)
-
-    if (flags.pad_char === "0") {
-        if (val < 0) {
-            ret = ret.substring(1)
-            ret = "-" + format_padding(ret, flags, true)
-        }
-        var sign = format_sign(val, flags)
-        if (sign !== "") {
-            ret = sign + format_padding(ret, flags, true)
+// d i u o x X
+function mod_format_int(val, flags) {
+    let type = flags.conversion_type,
+        base = {o: 8, x: 16, X: 16}[type] ?? 10
+    if (! $B.is_int(val)) {
+        if (base == 10) {
+            val = mod_convert(val, flags, _b_.int, ['__int__', '__index__'])
+        } else {
+            $B.RAISE(_b_.TypeError, `%${type} format: an integer is ` +
+                `required, not ${$B.class_name(val)}`)
         }
     }
-
-    if (flags.alternate) {
-        if (ret.charAt(0) === "-") {ret = "-0o" + ret.slice(1)} else {ret = "0o" + ret}
+    val = $B.int_value(val)
+    if (typeof val == 'boolean') {
+        val = val ? 1 : 0
     }
-    return format_padding(ret, flags)
+    let is_neg = val < 0,
+        digits = (is_neg ? -val : val).toString(base),
+        precision = mod_precision(flags, 0)
+    if (precision - digits.length > max_repeat) {
+        $B.RAISE(_b_.OverflowError, 'precision too large')
+    }
+    digits = digits.padStart(precision, '0')
+    let prefix = flags.alternate && base != 10 ? '0' + type : ''
+    if (type == 'X') {
+        digits = digits.toUpperCase()
+    }
+    return format_number(mod_sign(is_neg, flags) + prefix, digits, '',
+        mod_layout(flags))
+}
+
+// e E f F g G
+function mod_format_float(val, flags) {
+    val = mod_convert(val, flags, _b_.float, ['__float__', '__index__'])
+    return $B.format_float(val, {
+        type: flags.conversion_type,
+        precision: mod_precision(flags, 6),
+        alternate: flags.alternate,
+        sign: mod_sign(false, flags),
+        ...mod_layout(flags)
+    })
 }
 
 function series_of_bytes(val, flags) {
@@ -580,7 +573,7 @@ function series_of_bytes(val, flags) {
             } catch (err) {
                 if ($B.is_exc(err, _b_.StopIteration)) {
                     var b = _b_.bytes.$factory(ints)
-                    return format_padding($B.bytes_decode(b, "ascii"), flags)
+                    return format_truncated($B.bytes_decode(b, "latin-1"), flags)
                 }
                 throw err
             }
@@ -588,7 +581,7 @@ function series_of_bytes(val, flags) {
     } else {
         try {
             var bytes_obj = $B.$getattr(val, "__bytes__")()
-            return format_padding($B.bytes_decode(bytes_obj), flags)
+            return format_truncated($B.bytes_decode(bytes_obj, "latin-1"), flags)
         } catch (err) {
             if ($B.is_exc(err, _b_.AttributeError)) {
                 $B.RAISE(_b_.TypeError, "%b does not accept '" +
@@ -615,196 +608,57 @@ var single_char_format = function(val, flags, type) {
     } else {
         if ($B.is_str(val)) {
             if (_b_.str.mp_length(val) == 1) {
-                return val
+                return format_padding(val, flags)
             }
             $B.RAISE(_b_.TypeError, "%c requires int or char")
         } else if (! $B.is_int(val)) {
             $B.RAISE(_b_.TypeError, "%c requires int or char")
         }
-        if ($B.is_big_int(val)) {
-            val = $B.int_value(val)
-            if((val < 0 || val >= 0x110000) ||
-                    (val < 0 || val >= 0x110000)){
-                $B.RAISE(_b_.OverflowError, '%c arg not in range(0x110000)')
-            }
+        if ($B.int_value(val) < 0 || $B.int_value(val) >= 0x110000) {
+            $B.RAISE(_b_.OverflowError, '%c arg not in range(0x110000)')
         }
     }
     return format_padding(_b_.chr(val), flags)
 }
 
-var num_flag = function(c, flags) {
-    if (c === "0" && ! flags.padding && ! flags.decimal_point && ! flags.left) {
-        flags.pad_char = "0"
-        return
+function mod_convert(val, flags, cls, methods) {
+    // Convert val to cls (int or float) if it is a number, or if its class
+    // has one of the methods
+    if (! $B.$isinstance(val, [_b_.int, _b_.float]) &&
+            ! methods.some(method => $B.$getattr($B.get_class(val), method,
+                $B.NULL) !== $B.NULL)) {
+        $B.RAISE(_b_.TypeError, `%${flags.conversion_type} format: a real ` +
+            `number is required, not ${$B.class_name(val)}`)
     }
-    if (!flags.decimal_point) {
-        flags.padding = (flags.padding || "") + c
-    } else {
-        flags.precision = (flags.precision || "") + c
+    return cls.$factory(val)
+}
+
+var format_padding = function(s, flags) {
+    // for strings: a 0 before the width is ignored
+    return format_width(s.toString(),
+        mod_layout({...flags, pad_char: ' '})).string
+}
+
+var format_truncated = function(s, flags) {
+    // for strings, the precision is the maximum length
+    if (flags.precision !== undefined) {
+        s = Array.from(s.toString()).slice(0, mod_precision(flags)).join('')
     }
-}
-
-// exception thrown when an unsupported char is encountered in legacy format
-var UnsupportedChar = function() {
-    this.name = "UnsupportedChar"
-}
-
-var decimal_point_flag = function(val, flags) {
-    if (flags.decimal_point) {
-        // can only have one decimal point
-        throw new UnsupportedChar()
-    }
-    flags.decimal_point = true
-}
-
-var neg_flag = function(val, flags) {
-    flags.pad_char = " "  // overrides '0' flag
-    flags.left = true
-}
-
-var space_flag = function(val, flags) {
-    flags.space = true
-}
-
-var sign_flag = function(val, flags) {
-    flags.sign = true
-}
-
-var alternate_flag = function(val, flags) {
-    flags.alternate = true
-}
-
-
-var number_check = function(s, flags) {
-    if (! $B.$isinstance(s, [_b_.int, _b_.float])) {
-        var type = flags.conversion_type
-        $B.RAISE(_b_.TypeError, `%${type} format: a real number ` +
-            `is required, not ${$B.class_name(s)}`)
-    }
-}
-
-var get_char_array = function(size, char) {
-    if (size <= 0) {
-        return ""
-    }
-    return new Array(size + 1).join(char)
-}
-
-var format_padding = function(s, flags, minus_one) {
-    var padding = flags.padding
-    if (! padding) {  // undefined
-        return s
-    }
-    s = s.toString()
-    padding = parseInt(padding, 10)
-    if (minus_one) {  // numeric formatting where sign goes in front of padding
-        padding -= 1
-    }
-    if (! flags.left) {
-        return get_char_array(padding - s.length, flags.pad_char) + s
-    } else {
-        // left adjusted
-        return s + get_char_array(padding - s.length, flags.pad_char)
-    }
+    return format_padding(s, flags)
 }
 
 const max_precision = 2 ** 31 - 4,
       max_repeat = 2 ** 30 - 1
 
-var format_int_precision = function(val, flags) {
-    var precision = flags.precision
-    if (! precision) {
-        return _b_.str.$factory(val)
-    }
-    precision = parseInt(precision, 10)
-    if (precision > max_precision) {
-        $B.RAISE(_b_.OverflowError, 'precision too large')
-    }
-    var s
-    if ($B.is_big_int(val)) {
-       s = $B.int_value(val).toString()
-    } else {
-       s = val.toString()
-    }
-    if (precision - s.length > max_repeat) {
-        $B.RAISE(_b_.OverflowError, 'precision too large')
-    }
-    if (s[0] === "-") {
-        return "-" + "0".repeat(Math.max(0, precision - s.length + 1)) +
-            s.slice(1)
-    }
-    return "0".repeat(Math.max(0, precision - s.length)) + s
-}
-
-var format_float_precision = function(val, upper, flags, modifier) {
-    var precision = flags.precision
-    if (isFinite(val)) {
-        return modifier(val, precision, flags, upper)
-    }
-    if (val === Infinity) {
-        val = "inf"
-    } else if (val === -Infinity) {
-        val = "-inf"
-    } else {
-        val = "nan"
-    }
-    if (upper) {
-        return val.toUpperCase()
-    }
-    return val
-}
-
-var format_sign = function(val, flags) {
-    if (flags.sign) {
-        if (val >= 0 || isNaN(val) || val === Number.POSITIVE_INFINITY) {
-            return "+"
-        }
-    } else if (flags.space) {
-        if (val >= 0 || isNaN(val)) {
-            return " "
-        }
-    }
-    return ''
-}
-
 var str_format = function(val, flags) {
-    // string format supports left and right padding
-    flags.pad_char = " "  // even if 0 padding is defined, don't use it
-    return format_padding(_b_.str.$factory(val), flags)
-}
-
-var num_format = function(val, flags) {
-    number_check(val, flags)
-    if ($B.$isinstance(val, _b_.float)) {
-        val = parseInt(val.value)
-    } else if (! $B.is_int(val)) {
-        val = parseInt(val)
-    } else if ($B.$isinstance(val, _b_.bool)) {
-        val = val ? 1 : 0
-    }
-
-    var s = format_int_precision(val, flags)
-    if (flags.pad_char === "0") {
-        if (val < 0) {
-            s = s.substring(1)
-            return "-" + format_padding(s, flags, true)
-        }
-        var sign = format_sign(val, flags)
-        if (sign !== "") {
-            return sign + format_padding(s, flags, true)
-        }
-    }
-
-    return format_padding(format_sign(val, flags) + s, flags)
+    return format_truncated(_b_.str.$factory(val), flags)
 }
 
 var repr_format = function(val, flags) {
-    flags.pad_char = " "  // even if 0 padding is defined, don't use it
-    return format_padding(_b_.repr(val), flags)
+    return format_truncated(_b_.repr(val), flags)
 }
 
 var ascii_format = function(val, flags, type) {
-    flags.pad_char = " "  // even if 0 padding is defined, don't use it
     var ascii
     if (type == 'bytes') {
         var repr = _b_.repr(val)
@@ -813,209 +667,7 @@ var ascii_format = function(val, flags, type) {
     } else {
         ascii = _b_.ascii(val)
     }
-    return format_padding(ascii, flags)
-}
-
-// converts val to Javascript number and sets precision if missing
-var _float_helper = function(val, flags) {
-    number_check(val, flags)
-    if (flags.precision === undefined) {
-        if (! flags.decimal_point) {
-            flags.precision = 6
-        } else {
-            flags.precision = 0
-        }
-    } else {
-        flags.precision = parseInt(flags.precision, 10)
-        validate_precision(flags.precision)
-    }
-    return $B.is_int(val) ? val : val.value
-}
-
-var validate_precision = function(precision) {
-    // force precision to limits of javascript
-    if (precision > 20) {
-        precision = 20
-    }
-}
-
-function handle_special_values(value, upper) {
-    var special
-    if (isNaN(value)) {
-        special = upper ? "NAN" : "nan"
-    } else if (value == Number.POSITIVE_INFINITY) {
-        special = upper ? "INF" : "inf"
-    } else if (value == Number.NEGATIVE_INFINITY) {
-        special = upper ? "-INF" : "-inf"
-    }
-    return special
-}
-
-// gG
-var floating_point_format = function(value, upper, flags) {
-    var val = _float_helper(value, flags)
-    var special = handle_special_values(val, upper)
-    if (special) {
-        return format_padding(format_sign(val, flags) + special, flags)
-    }
-    var p = flags.precision
-    if (p == 0) {
-        p = 1
-    }
-    var exp_format = val.toExponential(p - 1),
-        e_index = exp_format.indexOf('e'),
-        exp = parseInt(exp_format.substr(e_index + 1)),
-        res
-
-    function remove_zeros(v) {
-        if (flags.alternate) {
-            return v
-        }
-        if (v.indexOf('.') > -1) {
-            while (v.endsWith('0')) {
-                v = v.substr(0, v.length - 1)
-            }
-            if (v.endsWith('.')) {
-                v = v.substr(0, v.length - 1)
-            }
-        }
-        return v
-    }
-
-    if (-4 <= exp && exp < p) {
-        /*
-        If m <= exp < p, where m is -4 for floats and -6 for Decimals, the
-        number is formatted with presentation type 'f' and precision p-1-exp
-        */
-        flags.precision = Math.max(0, p - 1 - exp)
-        res = floating_point_decimal_format(value, upper, flags)
-        res = remove_zeros(res)
-    } else {
-        /*
-        Otherwise, the number is formatted with presentation type 'e' and
-        precision p-1
-        */
-        flags.precision = Math.max(0, p - 1)
-        var delim = upper ? 'E' : 'e',
-            exp_fmt = floating_point_exponential_format(value, upper, flags),
-            parts = exp_fmt.split(delim)
-        parts[0] = remove_zeros(parts[0])
-        res = parts.join(delim)
-    }
-    return format_padding(format_sign(val, flags) + res, flags)
-}
-
-var roundDownToFixed = $B.roundDownToFixed = function(v, d) {
-    if (d == 0 && v.toString().indexOf('e') > -1) {
-        // with precision 0, never include "e"
-        return BigInt(v).toString()
-    }
-    const mul = Math.pow(10, d)
-    var is_neg = v < 0
-    if (is_neg) {
-        v = -v
-    }
-    var res_floor = (Math.floor(v * mul) / mul).toFixed(d),
-        res_ceil = (Math.ceil(v * mul) / mul).toFixed(d),
-        res
-    if (v - res_floor == res_ceil - v) {
-        // if two multiples are equally close, rounding is done toward
-        // the even choice
-        var last = res_floor[res_floor.length - 1]
-        res = last.match(/[02468]/) ? res_floor : res_ceil
-    } else {
-        res = v - res_floor < res_ceil - v ? res_floor : res_ceil
-    }
-    return is_neg ? '-' + res : res
-}
-
-// fF
-var floating_point_decimal_format = function(val, upper, flags) {
-    val = _float_helper(val, flags)
-    var unpadded = format_float_precision(val, upper, flags,
-        function(val, precision, flags) {
-            let res = to_decimal(val, precision)
-            //var res = roundDownToFixed(val, precision)
-            if (precision === 0 && flags.alternate) {
-                res += '.'
-            }
-            if (Object.is(val, -0)) {
-                res = '-' + res
-            }
-            return res
-        })
-    return format_padding(format_sign(val, flags) + unpadded,
-        flags)
-}
-
-var _floating_exp_helper = function(val, precision, flags, upper) {
-    var is_neg = false,
-        val_pos = val.toString()
-    if (val < 0) {
-        is_neg = true
-        val_pos = val_pos.substr(1)
-    } else if (Object.is(val, -0)) {
-        is_neg = true
-    }
-
-    var parts = val_pos.split('.'),
-        exp = 0,
-        exp_sign = '+',
-        mant
-    if (parts[0] == '0') {
-        if (parts[1]) {
-            exp_sign = '-'
-            exp++
-            var i = 0
-            while (parts[1][i] == '0') {
-                i++
-            }
-            exp += i
-            mant = parts[1][i]
-            if (parts[1][i + 1]) {
-                mant += '.' + parts[1].substr(i + 1)
-            }
-        } else {
-            mant = '0'
-        }
-    } else {
-        exp = parts[0].length - 1
-        mant = parts[0][0]
-        if (parts[0].length > 1) {
-            mant += '.' + parts[0].substr(1) + (parts[1] || '')
-        } else if (parts[1]) {
-            mant += '.' + parts[1]
-        }
-    }
-    mant = parseFloat(mant)
-    // round mantissa to precision
-    mant = roundDownToFixed(parseFloat(mant), precision)
-    if (parseFloat(mant) == 10) {
-        // 9.5 is rounded to 10 !
-        parts = mant.split('.')
-        parts[0] = '1'
-        mant = parts.join('.')
-        exp = parseInt(exp) + (exp_sign == '+' ? 1 : -1)
-        if (exp == 0) {
-            exp_sign = '+'
-        }
-    }
-    if (flags.alternate && mant.indexOf('.') == -1) {
-        mant += '.'
-    }
-
-    if (exp.toString().length == 1) {
-        // exponent has at least 2 digits
-        exp = '0' + exp
-    }
-    return `${is_neg ? '-' : ''}${mant}${upper ? 'E' : 'e'}${exp_sign}${exp}`
-}
-
-// eE
-var floating_point_exponential_format = function(value, upper, flags) {
-    var val = _float_helper(value, flags)
-    return format_padding(format_sign(val, flags) +
-        format_float_precision(val, upper, flags, _floating_exp_helper), flags)
+    return format_truncated(ascii, flags)
 }
 
 function is_mapping(obj) {
@@ -1105,48 +757,21 @@ function parse_mod_format(s, type, pos) {
 var char_mapping = {
     "b": series_of_bytes,
     "s": str_format,
-    "d": num_format,
-    "i": num_format,
-    "u": num_format,
-    "o": octal_format,
     "r": repr_format,
     "a": ascii_format,
-    "g": function(val, flags) {
-        return floating_point_format(val, false, flags)
-    },
-    "G": function(val, flags) {
-        return floating_point_format(val, true, flags)
-    },
-    "f": function(val, flags) {
-        return floating_point_decimal_format(val, false, flags)
-    },
-    "F": function(val, flags) {
-        return floating_point_decimal_format(val, true, flags)
-    },
-    "e": function(val, flags) {
-        return floating_point_exponential_format(val, false, flags)
-    },
-    "E": function(val, flags) {
-        return floating_point_exponential_format(val, true, flags)
-    },
-    "x": function(val, flags) {return signed_hex_format(val, false, flags)},
-    "X": function(val, flags) {return signed_hex_format(val, true, flags)},
     "c": single_char_format,
-    "0": function(val, flags) {return num_flag("0", flags)},
-    "1": function(val, flags) {return num_flag("1", flags)},
-    "2": function(val, flags) {return num_flag("2", flags)},
-    "3": function(val, flags) {return num_flag("3", flags)},
-    "4": function(val, flags) {return num_flag("4", flags)},
-    "5": function(val, flags) {return num_flag("5", flags)},
-    "6": function(val, flags) {return num_flag("6", flags)},
-    "7": function(val, flags) {return num_flag("7", flags)},
-    "8": function(val, flags) {return num_flag("8", flags)},
-    "9": function(val, flags) {return num_flag("9", flags)},
-    "-": neg_flag,
-    " ": space_flag,
-    "+": sign_flag,
-    ".": decimal_point_flag,
-    "#": alternate_flag
+    "d": mod_format_int,
+    "i": mod_format_int,
+    "u": mod_format_int,
+    "o": mod_format_int,
+    "x": mod_format_int,
+    "X": mod_format_int,
+    "e": mod_format_float,
+    "E": mod_format_float,
+    "f": mod_format_float,
+    "F": mod_format_float,
+    "g": mod_format_float,
+    "G": mod_format_float
 }
 
 $B.format_type = char_mapping
@@ -1505,8 +1130,7 @@ $B.format_float = function(self, format_spec) {
     let pf
     if (special) {
         // in capitals for the capital types only, and followed by % for %
-        pf = format_sign(value, fmt) +
-            ("EFG".includes(fmt.type ?? "-") ? special.toUpperCase() : special) +
+        pf = ("EFG".includes(fmt.type ?? "-") ? special.toUpperCase() : special) +
             (fmt.type == "%" ? "%" : "")
     } else {
         pf = preformat(value, fmt)

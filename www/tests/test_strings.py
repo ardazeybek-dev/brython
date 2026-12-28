@@ -674,4 +674,45 @@ assert it.__length_hint__() == 3
 # PR 3221
 assert ("a" + chr(0x1F600) + "b").partition(chr(0x1F600)) == ('a', '😀', 'b')
 
+# printf-style formatting: precision for strings
+assert '%.3s' % 'abcdef' == 'abc'
+assert '%6.2s|%-6.2r|' % ('abc', 'abc') == '    ab|' + "'a    |"
+assert b'%.2s' % b'abc' == b'ab'
+assert b'%b%c' % (b'\xff', 254) == b'\xff\xfe'
+assert '%5s|' % '\U0001f600' == '    \U0001f600|'
+assert '%5c|%-5c|' % ('a', 98) == '    a|b    |'
+
+# floats
+assert '%g' % 1e-7 == '1e-07'
+assert '%g' % 999999.5 == '1e+06'
+assert '%e' % 1e-7 == '1.000000e-07'
+assert '%.1f' % (2 ** 70) == '1180591620717411303424.0'
+assert '%f' % True == '1.000000'
+assert '%.1e' % 255 == '2.6e+02'
+assert '%.1e' % 245 == '2.4e+02'
+assert '%08.2f|%+08.2f|% 08.2f' % (-7, 7, 7) == '-0007.00|+0007.00| 0007.00'
+assert '%-8.1f|%08.1f' % (-1.5, float('-inf')) == '-1.5    |-0000inf'
+assert '%#.0f %#g' % (2, 1.5) == '2. 1.50000'
+
+# integers
+assert '%d %d' % (1e-7, -1.9) == '0 -1'
+assert '%+o %#o % x' % (8, -8, 255) == '+10 -0o10  ff'
+assert '%#08x|%#.4X|%-#8x|' % (255, 255, 255) == '0x0000ff|0X00FF|0xff    |'
+assert '%*d|%*d|%.*f' % (5, 3, -5, 3, 1, 2.25) == '    3|3    |2.2'
+for value, exc in ((float('inf'), OverflowError), (float('nan'), ValueError),
+        ('1', TypeError)):
+    assert_raises(exc, lambda x: '%d' % x, value)
+for spec in '%x', '%o':
+    assert_raises(TypeError, lambda x: spec % x, 1.5)
+assert_raises(OverflowError, lambda: '%c' % -1)
+
+# objects with a method __float__ or __int__
+class Number:
+    def __float__(self):
+        return 2.5
+    def __int__(self):
+        return 3
+
+assert '%.2f %d' % (Number(), Number()) == '2.50 3'
+
 print("passed all tests...")
