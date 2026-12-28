@@ -65,22 +65,10 @@ function $last(t) {
 }
 
 function fail(message, pos, pattern) {
-    var err = $B.EXC(error, message)
-    err.msg = message
-    err.pos = pos
-    if (pattern) {
-        err.pattern = pattern.py_obj // Python object passed to compile()
-        err.lineno = 1
-        var linestart = 0
-        for (var i = 0, len = pattern.string.length; i < pos; i++) {
-            if (pattern.string[i] == '\n') {
-                err.lineno++
-                linestart = i + 1
-            }
-        }
-        err.colno = pos - linestart + 1
-    }
-    throw err
+    // re.PatternError computes lineno and colno from the pattern and pos
+    throw $B.$call(error, message,
+        pattern ? pattern.py_obj : _b_.None, // Python object passed to compile()
+        pos ?? _b_.None)
 }
 
 function warn(klass, message, pos, text) {
@@ -913,68 +901,140 @@ function* tokenize(pattern, type, _verbose){
     }
 }
 
-function transform_repl(data, pattern) {
-    // data.repl is a StringObj instance
-    var repl = data.repl.string
-    repl = repl.replace(/\\n/g, '\n')
-    repl = repl.replace(/\\r/g, '\r')
-    repl = repl.replace(/\\t/g, '\t')
-    repl = repl.replace(/\\b/g, '\b')
-    repl = repl.replace(/\\v/g, '\v')
-    repl = repl.replace(/\\f/g, '\f')
-    repl = repl.replace(/\\a/g, '\x07')
-    repl = repl.replace(/\\\\/g, '\\')
-    var split_backrefs = repl.split(/(\\\d+)/)
-    var has_backref = split_backrefs.length > 1
-    //data.repl1 = repl1
-    if (has_backref) {
-        //parts.push(repl.substr(next_pos))
-        parts = split_backrefs
-        for (var i = 1; i < parts.length; i +=2) {
-            parts[i] = parseInt(parts[i].substr(1))
-        }
-        data.repl = function(bmo) {
-            var mo = bmo.mo,
-                res = parts[0],
-                groups = mo.$groups,
-                s = mo.string,
-                group,
-                is_bytes = s.type == 'bytes'
-            for (var i = 1, len = parts.length; i < len; i += 2) {
-                if (parts[i] == 0) {
-                    var x = s.substring(mo.start, mo.end)
-                    if (is_bytes) {
-                        x = $B.bytes_decode(x, 'latin-1')
-                    }
-                    res += x
-                } else if (groups[parts[i]] === undefined) {
-                    if (mo.node.$groups[parts[i]] !== undefined) {
-                        // group is defined in the RE, but didn't contribute
-                        // to the match
-                        // groups[parts[i]] = ''
-                    } else {
-                        // group is not defined in the RE
-                        pos++
-                        group_num = parts[i].toString().substr(0, 2)
-                        fail(`invalid group reference ${group_num}`, pos)
-                    }
-                } else {
-                    group = groups[parts[i]]
-                    var x = s.substring(group.start, group.end)
-                    if (is_bytes) {
-                        x = $B.bytes_decode(x, 'latin-1')
-                    }
-                    res += x
-                }
-                res += parts[i + 1]
-            }
-            return res
-        }
-    } else {
-        data.repl = new StringObj(repl)
-        data.repl1 = repl
+const template_escapes = {
+    a: '\x07',
+    b: '\b',
+    f: '\f',
+    n: '\n',
+    r: '\r',
+    t: '\t',
+    v: '\v',
+    '\\': '\\'
+}
+
+function parse_template(repl, groups) {
+    // Parse the replacement string of sub(), subn() and expand(), like
+    // parse_template() in CPython's re/_parser.py
+    // repl is a StringObj instance, groups are the groups of the pattern
+    // Return a list of literals (strings) and of group references (numbers)
+    let chars = Array.from(repl.codepoints, cp => String.fromCodePoint(cp)),
+        nb_groups = Object.keys(groups).filter(key => isFinite(key)).length,
+        parts = [''],
+        pos = 0
+
+    function is_octal(char) {
+        return char !== undefined && /^[0-7]$/.test(char)
     }
-    return data
+
+    function add_literal(text) {
+        if (typeof parts[parts.length - 1] == 'string') {
+            parts[parts.length - 1] += text
+        } else {
+            parts.push(text)
+        }
+    }
+
+    function add_group(num, ref_pos) {
+        if (num > nb_groups) {
+            fail(`invalid group reference ${num}`, ref_pos, repl)
+        }
+        parts.push(num)
+    }
+
+    while (pos < chars.length) {
+        let start = pos,
+            char = chars[pos++]
+        if (char != '\\') {
+            add_literal(char)
+            continue
+        }
+        char = chars[pos++]
+        if (char === undefined) {
+            fail('bad escape (end of pattern)', start, repl)
+        }
+        if (char == 'g') {
+            if (chars[pos] != '<') {
+                fail('missing <', pos, repl)
+            }
+            let name_start = pos + 1,
+                name_end = chars.indexOf('>', name_start),
+                name = chars.slice(name_start,
+                    name_end == -1 ? chars.length : name_end).join('')
+            if (name == '') {
+                fail('missing group name', name_start, repl)
+            }
+            if (name_end == -1) {
+                fail('missing >, unterminated name', name_start, repl)
+            }
+            if (/^[0-9]+$/.test(name)) {
+                add_group(parseInt(name), name_start)
+            } else {
+                let is_bytes = repl.type == 'bytes'
+                if (is_bytes ? ! /^[A-Za-z_][A-Za-z_0-9]*$/.test(name) :
+                        ! _b_.str.tp_funcs.isidentifier(name)) {
+                    let name_repr = is_bytes ? _b_.ascii(name) : _b_.repr(name)
+                    fail(`bad character in group name ${name_repr}`,
+                        name_start, repl)
+                }
+                if (! Object.hasOwn(groups, name)) {
+                    $B.RAISE(_b_.IndexError,
+                        `unknown group name ${_b_.repr(name)}`)
+                }
+                add_group(groups[name].num, name_start)
+            }
+            pos = name_end + 1
+        } else if (/^[0-9]$/.test(char)) {
+            let digits = char
+            if (char == '0') {
+                // octal escape: up to 2 more digits
+                while (digits.length < 3 && is_octal(chars[pos])) {
+                    digits += chars[pos++]
+                }
+                add_literal(String.fromCharCode(parseInt(digits, 8)))
+                continue
+            }
+            if (chars[pos] !== undefined && /^[0-9]$/.test(chars[pos])) {
+                digits += chars[pos++]
+                if (/^[0-7]{2}$/.test(digits) && is_octal(chars[pos])) {
+                    digits += chars[pos++]
+                    let code = parseInt(digits, 8)
+                    if (code > 0o377) {
+                        fail(`octal escape value \\${digits} outside of ` +
+                            'range 0-0o377', start, repl)
+                    }
+                    add_literal(String.fromCharCode(code))
+                    continue
+                }
+            }
+            add_group(parseInt(digits), start + 1)
+        } else if (Object.hasOwn(template_escapes, char)) {
+            add_literal(template_escapes[char])
+        } else if (/^[A-Za-z]$/.test(char)) {
+            fail(`bad escape \\${char}`, start, repl)
+        } else {
+            add_literal('\\' + char)
+        }
+    }
+    return parts
+}
+
+function expand_template(parts, mo) {
+    // parts is the result of parse_template(), mo is an instance of MO
+    // Return a Javascript string
+    let res = ''
+    for (let part of parts) {
+        if (typeof part == 'string') {
+            res += part
+            continue
+        }
+        let group = part == 0 ? mo : mo.$groups[part]
+        if (group !== undefined) { // else the group didn't match
+            let text = mo.string.substring(group.start, group.end)
+            res += mo.string.type == 'bytes' ?
+                $B.bytes_decode(text, 'latin-1') : text
+        }
+    }
+    return res
 }
 
 function Flag_eq(self, other) {
@@ -1407,13 +1467,14 @@ Pattern_funcs.sub = function() {
     var $ = $B.args("sub", 4,
                 {self: null, repl: null, string: null, count: null},
                 arguments, {count: 0})
-    var data = prepare({string: $.string})
-    if ($.self.$pattern.type != data.string.type) {
-        $B.RAISE(_b_.TypeError, "not the same type for pattern " +
-            "and string")
-    }
-
     return module.sub($.self, $.repl, $.string, $.count)
+}
+
+Pattern_funcs.subn = function() {
+    var $ = $B.args("subn", 4,
+                {self: null, repl: null, string: null, count: null},
+                arguments, {count: 0})
+    return module.subn($.self, $.repl, $.string, $.count)
 }
 
 Pattern_funcs.match = Pattern_funcs.prefixmatch // soft deprecated in version 3.15
@@ -1421,7 +1482,7 @@ Pattern_funcs.match = Pattern_funcs.prefixmatch // soft deprecated in version 3.
 Pattern.tp_methods = [
     "__copy__", "__deepcopy__", "__reduce__", "__reduce_ex__", "findall",
     "finditer", "fullmatch", "match", "prefixmatch", "scanner", "search",
-    "split", "sub"
+    "split", "sub", "subn"
 ]
 
 Pattern.tp_getset = ["groupindex", "pattern", "flags", "groups"]
@@ -3100,33 +3161,42 @@ function prepare(args) {
 
 
 function subn(pattern, repl, string, count, flags) {
-    // string is a StringObj instance
-    // pattern is either a Pattern instance or a StringObj instance
-    var res = '',
-        pos = 0,
-        nb_sub = 0
+    // The arguments are the Python objects passed to sub() or subn()
+    check_pattern_flags(pattern, flags)
+    let has_callable = _b_.callable(repl),
+        args = has_callable ? {string} : {string, repl}
+    if ($B.exact_type(pattern, Pattern)) {
+        pattern = pattern.$pattern
+        args = prepare(args)
+        if (pattern.type != args.string.type) {
+            $B.RAISE(_b_.TypeError, "not the same type for pattern " +
+                "and string")
+        }
+    } else {
+        args = prepare({pattern, ...args})
+        pattern = compile(args.pattern, flags)
+    }
+    string = args.string
 
-    if (pattern instanceof StringObj) {
-        pattern = compile(pattern, flags)
-    }
-    if (typeof repl != "function") {
-        var data1 = transform_repl({repl}, pattern)
-        repl1 = data1.repl1
-    }
-    pos = 0
+    let res = '',
+        pos = 0,
+        nb_sub = 0,
+        template = has_callable ? null :
+            parse_template(args.repl, pattern.groups)
+
     var s = string.to_str()
     for (var bmo of module.finditer(Pattern.$factory(pattern), s).js_gen) {
         // finditer yields instances of MatchObject
         var mo = bmo.mo // instance of MO
         res += from_codepoint_list(string.codepoints.slice(pos, mo.start))
-        if (typeof repl == "function") {
+        if (has_callable) {
             var x = $B.$call(repl, bmo)
             if ($B.exact_type(x, _b_.bytes)) {
                 x = $B.bytes_decode(x, 'latin-1')
             }
             res += x
         } else {
-            res += repl1
+            res += expand_template(template, mo)
         }
         nb_sub++
         pos = mo.end
@@ -3141,6 +3211,8 @@ function subn(pattern, repl, string, count, flags) {
     }
     if (pattern.type === "bytes") {
         res = _b_.str.tp_funcs.encode(res, "latin-1")
+    } else {
+        res = $B.String(res)
     }
     return [res, nb_sub]
 }
@@ -3435,15 +3507,11 @@ MatchObject_funcs.end = function(self) {
 
 MatchObject_funcs.expand = function() {
     var $ = $B.args("expand", 2, {self: null, template: null}, arguments)
-    var data = {
-        repl: new StringObj($.template),
-    }
-    data = transform_repl(data, {groups: $.self.mo.node.$groups})
-    if (typeof data.repl == "function") {
-        return $B.$call(data.repl, MatchObject.$factory($.self.mo))
-    } else {
-        return data.repl1
-    }
+    var mo = $.self.mo,
+        parts = parse_template(new StringObj($.template), mo.node.$groups),
+        res = expand_template(parts, mo)
+    return mo.string.type == 'bytes' ?
+        _b_.str.tp_funcs.encode(res, 'latin-1') : $B.String(res)
 }
 
 MatchObject_funcs.group = function(self) {
@@ -4180,54 +4248,14 @@ var module = {
         var $ = $B.args("sub", 5,
                 {pattern: null, repl: null, string: null, count: null, flags: null},
                 arguments, {count: 0, flags: no_flag})
-        var pattern = $.pattern,
-            repl = $.repl,
-            string = $.string,
-            count = $.count,
-            flags = $.flags,
-            data
-        check_pattern_flags(pattern, flags)
-        if (typeof repl != "function") {
-            if (! $B.exact_type(pattern, Pattern)) {
-                data = prepare({pattern, string, repl})
-                pattern = compile(data.pattern, flags)
-            } else {
-                data = prepare({string, repl})
-                flags = pattern.flags
-                pattern = pattern.$pattern
-            }
-            data = transform_repl(data, pattern)
-        } else {
-            if (! $B.exact_type(pattern, Pattern)) {
-                data = prepare({pattern, string})
-                pattern = compile(data.pattern, flags)
-            } else {
-                data = prepare({string})
-                flags = pattern.flags
-                pattern = pattern.$pattern
-            }
-            data.repl = repl
-        }
-        return subn(pattern, data.repl, data.string, count, flags)[0]
+        return subn($.pattern, $.repl, $.string, $.count, $.flags)[0]
     },
     subn: function() {
-        var $ = $B.args("sub", 5,
+        var $ = $B.args("subn", 5,
                 {pattern: null, repl: null, string: null, count: null, flags: null},
                 arguments, {count: 0, flags: no_flag})
-        var pattern = $.pattern,
-            repl = $.repl,
-            string = $.string,
-            count = $.count,
-            flags = $.flags,
-            data
-        if (! $B.exact_type(pattern, Pattern)) {
-            data = prepare({pattern, repl, string})
-        } else {
-            data = prepare({repl, string})
-            data.pattern = pattern.$pattern
-        }
-        return $B.fast_tuple(subn(data.pattern, data.repl, data.string, count,
-            flags))
+        return $B.fast_tuple(
+            subn($.pattern, $.repl, $.string, $.count, $.flags))
     }
 
 }
