@@ -119,4 +119,47 @@ assert mo.string[mo.start():mo.end()] == '/XbzhX/.../XcX/'
 
 assert re.sub(r'/\*(.|\n)*?\*/', '', 'a/*b*/.../*c*/d') == 'a...d'
 
+# group references in the replacement string
+assert re.sub('b', r'[\g<0>]', 'abc') == 'a[b]c'
+assert re.sub('(b)(c)?', r'\g<1>0-\g<2>', 'abcab') == 'ab0-cab0-'
+assert re.sub('(?P<x>b)', r'\g<x>\g<x>', 'abc') == 'abbc'
+assert re.sub('(?P<x>b)', r'\1\n\g<x>', 'abc') == 'ab\nbc'
+assert re.sub(b'(b)', rb'<\g<1>>', b'abc') == b'a<b>c'
+assert re.subn('b', r'[\g<0>]', 'abcb') == ('a[b]c[b]', 2)
+assert re.compile('b').subn(r'[\g<0>]', 'abcb', 1) == ('a[b]cb', 1)
+assert re.subn('b', lambda m: m[0].upper(), 'abc') == ('aBc', 1)
+assert re.search('(a)(b)?', 'ac').expand(r'\2-\g<1>') == '-a'
+assert re.search(b'(a)', b'ab').expand(rb'\1\g<0>') == b'aa'
+assert len(re.sub('b', r'\g<0>', 'a\U0001f600b')) == 3
+
+# escapes in the replacement string
+assert re.sub('(b)', r'\\1', 'abc') == r'a\1c'
+assert re.sub('b', r'\\n', 'abc') == r'a\nc'
+assert re.sub('b', r'\0', 'abc') == 'a\0c'
+assert re.sub('b', r'\1011', 'abc') == 'aA1c'
+assert re.sub('b', r'\.', 'abc') == r'a\.c'
+
+for repl, msg, pos in [
+        (r'\2', 'invalid group reference 2', 1),
+        (r'\g<2>', 'invalid group reference 2', 3),
+        (r'-\d', r'bad escape \d', 1),
+        ('-\\', 'bad escape (end of pattern)', 1),
+        (r'\g', 'missing <', 2),
+        (r'\g<', 'missing group name', 3),
+        (r'\g<1', 'missing >, unterminated name', 3),
+        (r'\g<1a>', "bad character in group name '1a'", 3),
+        (r'\400', r'octal escape value \400 outside of range 0-0o377', 0)
+        ]:
+    try:
+        re.sub('(b)', repl, 'abc')
+        raise Exception('should have raised re.error')
+    except re.error as exc:
+        assert (exc.msg, exc.pos) == (msg, pos), (repl, exc.msg, exc.pos)
+
+try:
+    re.sub('(b)', r'\g<x>', 'abc')
+    raise Exception('should have raised IndexError')
+except IndexError as exc:
+    assert exc.args[0] == "unknown group name 'x'"
+
 print('all tests ok..')
