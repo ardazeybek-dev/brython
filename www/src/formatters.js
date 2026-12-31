@@ -314,25 +314,6 @@ var format_sign = function(val, flags) {
     return ''
 }
 
-function round_half(value) {
-    let floor = Math.floor(value)
-    let ceil = Math.ceil(value)
-    if (floor == ceil) {
-        return value
-    }
-    let decimal = value - floor
-    if (decimal != 0 && decimal == ceil - value) {
-        // exact halves
-        let s = floor.toFixed(0)
-        if ('02468'.includes(s[s.length - 1])) {
-            return floor
-        } else {
-            return ceil
-        }
-    }
-    return value
-}
-
 function to_ratio(value) {
     // Return BigInts num and den such that num / den is exactly value, a
     // positive finite Javascript number
@@ -368,183 +349,74 @@ function to_decimal(number, precision) {
     return number < 0 ? '-' + res : res
 }
 
-function preformat(self, fmt) {
-    var value = self.value
-
-    if (fmt.type == "e" || fmt.type == "E") {
-        let res
-        if (fmt.precision == 0 && Math.abs(value) >= 1) {
-            value = round_half(value)
-        }
-
-        res = value.toExponential(fmt.precision)
-
-        if (res.includes('e')) {
-            let exp = parseInt(res.substr(res.search("e") + 1))
-            if (Math.abs(exp) < 10) {
-                res = res.substr(0, res.length - 1) + "0" +
-                    res.charAt(res.length - 1)
-            }
-        } else {
-            res += 'e+00'
-        }
-        let [i, f] = res.split('e')
-        if (fmt.alternate && ! i.includes('.')) {
-            i += '.'
-            res = [i, f].join('e')
-        }
-        res = fmt.type == "E" ? res.toUpperCase() : res
-        return res
-    }
-
-    if ('fF'.includes(fmt.type)) {
-        if (value == 0) {
-            return '0.' + '0'.repeat(fmt.precision)
-        }
-        let res = to_decimal(value, fmt.precision)
-        if (fmt.alternate && ! res.includes('.')) {
-            res += '.'
-        }
-        return res
-    }
-
-    var res
-    if (fmt.precision !== undefined) {
-        let prec = fmt.precision
-        if (prec == 0) {
-            if (Math.abs(value) > 1) {
-                value = round_half(value)
-            }
-            if ('fF'.includes(fmt.type)) {
-                let res = $B.roundDownToFixed(value, 0)
-                if (fmt.alternate && ! res.endsWith('.')) {
-                    res += '.'
-                }
-                return res
-            }
-        }
-        // apply float_round to a fake float with correct value
-        res = $B.float_round({value}, prec).value + ''
-        //res = to_decimal(value, prec)
-
-        if (value < 0 && ! res.startsWith('-')) {
-            // might happen eg if -0.001 is rounded to 0
-            res = '-' + res
-        }
-
-        let pt_pos = res.indexOf(".")
-        if(fmt.type !== undefined &&
-                (fmt.type == "%" || fmt.type.toLowerCase() == "f")){
-            if (pt_pos == -1) {
-                if (fmt.alternate || fmt.precision > 0) {
-                    res += '.'
-                }
-                res += "0".repeat(fmt.precision)
-            } else {
-                var missing = fmt.precision - res.length + pt_pos + 1
-                if (missing > 0) {
-                    res += "0".repeat(missing)
-                }
-            }
-        } else if (fmt.type && fmt.type.toLowerCase() == "g") {
-            let exp_fmt = preformat(self, {type: "e"}).split("e"),
-                exp = parseInt(exp_fmt[1])
-            let precision = fmt.precision
-            if (precision == 0) {
-                precision = 1
-            }
-            if (-4 <= exp && exp < precision) {
-                res = preformat(self,
-                        {type: "f", precision: precision - 1 - exp})
-            } else {
-                res = preformat(self,
-                    {type: "e", precision: precision - 1})
-            }
-            let parts = res.split("e")
-            if (fmt.alternate) {
-                if (parts[0].search(/\./) == -1) {
-                    parts[0] += '.'
-                }
-            } else {
-                let signif = parts[0]
-                if (signif.indexOf('.') > 0) {
-                    while (signif.endsWith("0")) {
-                        signif = signif.substr(0, signif.length - 1)
-                    }
-                }
-                if (signif.endsWith(".")) {
-                    signif = signif.substr(0, signif.length - 1)
-                }
-                parts[0] = signif
-            }
-            res = parts.join("e")
-            if (fmt.type == "G") {
-                res = res.toUpperCase()
-            }
-            return res
-        } else if (fmt.type === undefined) {
-            /*
-            For float this is like 'g', except that when fixed-point notation
-            is used to format the result, it always includes at least one
-            digit past the decimal point, and that scientific notation is used
-            from an exponent of the precision minus one.
-            */
-            let precision = Math.max(prec, 1),
-                exp = parseInt(value.toExponential(precision - 1).split('e')[1])
-            if (exp < -4 || exp >= precision - 1) {
-                let [mantissa, exponent] = preformat(self,
-                    {type: 'e', precision: precision - 1}).split('e')
-                if (! fmt.alternate && mantissa.includes('.')) {
-                    mantissa = mantissa.replace(/\.?0+$/, '')
-                }
-                res = mantissa + 'e' + exponent
-            } else {
-                res = preformat(self, {type: 'f', precision: precision - 1 - exp})
-            }
-        } else {
-            let res1 = value.toExponential(fmt.precision - 1),
-                exp = parseInt(res1.substr(res1.search("e") + 1))
-            if (exp < -4 || exp >= fmt.precision - 1) {
-                var elts = res1.split("e")
-                // Remove trailing 0 from mantissa
-                while (elts[0].endsWith("0")) {
-                    elts[0] = elts[0].substr(0, elts[0].length - 1)
-                }
-                res = elts.join("e")
-            }
-        }
+function to_exponential(number, precision) {
+    // Same as to_decimal, for the type 'e'
+    let abs = Math.abs(number),
+        exp = 0,
+        digits
+    if (abs == 0) {
+        digits = '0'.repeat(precision + 1)
     } else {
-        res = _b_.str.$factory(self)
-    }
-
-    if ((fmt.type === undefined && ! fmt.alternate) ||
-            "gGn".indexOf(fmt.type) != -1) {
-        // remove trailing 0 for non-exponential formats
-        if (res.search("e") == -1) {
-            while (res.charAt(res.length - 1) == "0") {
-                res = res.substr(0, res.length - 1)
-            }
+        let [num, den] = to_ratio(abs)
+        exp = parseInt(abs.toExponential().split('e')[1])
+        let scale = precision - exp
+        if (scale >= 0) {
+            num *= 10n ** BigInt(scale)
+        } else {
+            den *= 10n ** BigInt(-scale)
         }
-        if (res.charAt(res.length - 1) == ".") {
-            if (fmt.type === undefined) {
-                res += "0"
-            } else {
-                res = res.substr(0, res.length - 1)
-            }
+        digits = round_quotient(num, den) + ''
+        if (digits.length > precision + 1) {
+            // rounded up to the next power of 10
+            digits = digits.substr(0, precision + 1)
+            exp++
         }
     }
+    let res = digits[0]
+    if (precision > 0) {
+        res += '.' + digits.substr(1)
+    }
+    res += 'e' + (exp < 0 ? '-' : '+') + (Math.abs(exp) + '').padStart(2, '0')
+    return number < 0 ? '-' + res : res
+}
 
-    if (fmt.sign !== undefined) {
-        if ((fmt.sign == " " || fmt.sign == "+" ) && value > 0) {
-            res = fmt.sign + res
+function preformat(value, fmt) {
+    // Return the representation of a finite Javascript number for the options
+    // type, precision and alternate. The only sign that it can have is '-'
+    let {type, precision, alternate} = fmt,
+        res
+    if (type !== undefined && 'eE'.includes(type)) {
+        res = to_exponential(value, precision)
+    } else if (type !== undefined && 'fF%'.includes(type)) {
+        res = to_decimal(value, precision)
+    } else if (precision === undefined) {
+        res = _b_.str.$factory($B.fast_float(value))
+    } else {
+        // types g, G and n, or no type
+        // Without a type, scientific notation is used from an exponent of
+        // the precision minus one, and there is at least one digit past the
+        // decimal point when it is not used
+        precision = Math.max(precision, 1)
+        res = to_exponential(value, precision - 1)
+        let exp = parseInt(res.split('e')[1])
+        if (exp >= -4 && exp < precision - (type === undefined ? 1 : 0)) {
+            res = to_decimal(value, precision - 1 - exp)
+        }
+        if (! alternate) {
+            // remove the trailing zeros of the fractional part
+            res = res.replace(/(\.\d*?)0+(?=e|$)/, '$1').replace(/\.(?=e|$)/, '')
+        }
+        if (type === undefined && ! /[.e]/.test(res)) {
+            res += '.0'
         }
     }
-
-    if (fmt.type == "%") {
-        res += "%"
+    if (alternate && ! res.includes('.')) {
+        res = res.replace(/^-?\d+/, '$&.')
     }
-
-    return res
+    if (type == '%') {
+        res += '%'
+    }
+    return type !== undefined && 'EG'.includes(type) ? res.toUpperCase() : res
 }
 
 function is_bytes_like(obj) {
@@ -1327,6 +1199,7 @@ $B.format_int = function(self, format_spec) {
     switch (fmt.type) {
         case undefined:
         case "d":
+        case "n":
             res = value.toString()
             break
         case "b":
@@ -1348,8 +1221,6 @@ $B.format_int = function(self, format_spec) {
             res = (value < 0 ? "-" : "") + (fmt.alternate ? "0X" : "") +
                 (value < 0 ? -value : value).toString(16).toUpperCase()
             break
-        case "n":
-            return self // fix me
     }
 
     if (fmt.sign !== undefined) {
@@ -1407,10 +1278,10 @@ $B.format_float = function(self, format_spec) {
             ("EFG".includes(fmt.type ?? "-") ? special.toUpperCase() : special) +
             (fmt.type == "%" ? "%" : "")
     } else {
-        pf = preformat($B.fast_float(value), fmt)
+        pf = preformat(value, fmt)
     }
 
-    // Javascript toFixed and toExponential drop the sign of -0
+    // preformat() drops the sign of -0
     let is_neg = pf.startsWith('-') || Object.is(self.value, -0)
 
     if (fmt.z && parseFloat(pf) == 0) {
