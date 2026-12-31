@@ -241,6 +241,52 @@ assert str(b, encoding='ascii', errors='ignore') == "pythn"
 # issue 1071
 assert 'ß'.encode('ascii', 'ignore') == b''
 
+# characters that can't be encoded
+def encode_error(s, encoding, errors='strict'):
+    try:
+        s.encode(encoding, errors)
+    except UnicodeEncodeError as exc:
+        return exc.encoding, exc.object, exc.start, exc.end, exc.reason
+    raise AssertionError('should have raised UnicodeEncodeError')
+
+assert encode_error('a\xdf', 'ascii') == \
+    ('ascii', 'a\xdf', 1, 2, 'ordinal not in range(128)')
+assert encode_error('\U0001f600\u20ac\u20acb', 'latin-1') == \
+    ('latin-1', '\U0001f600\u20ac\u20acb', 0, 3, 'ordinal not in range(256)')
+assert encode_error('a\ud800', 'utf-8') == \
+    ('utf-8', 'a\ud800', 1, 2, 'surrogates not allowed')
+assert encode_error('a\u0416', 'cp1252') == \
+    ('charmap', 'a\u0416', 1, 2, 'character maps to <undefined>')
+
+s = 'a\xdf\u20ac\U0001f600z'
+assert s.encode('ascii', 'replace') == b'a???z'
+assert s.encode('ascii', 'xmlcharrefreplace') == b'a&#223;&#8364;&#128512;z'
+assert s.encode('latin-1', 'ignore') == b'a\xdfz'
+assert s.encode('latin-1', 'backslashreplace') == \
+    b'a\xdf\\u20ac\\U0001f600z'
+assert s.encode('cp1252', 'replace') == b'a\xdf\x80?z'
+assert 'a\ud800'.encode('utf-8', 'replace') == b'a?'
+assert 'a\udcff'.encode('utf-8', 'surrogateescape') == b'a\xff'
+assert_raises(LookupError, s.encode, 'ascii', 'unknown')
+assert 'abc'.encode('ascii', 'unknown') == b'abc'
+
+# the table of these encodings has code points as keys
+assert 'a5\xe9'.encode('cp850') == b'a5\x82'
+assert 'a5\xe9'.encode('cp437') == b'a5\x82'
+
+# bytes that can't be decoded
+try:
+    b'a\x81'.decode('cp1252')
+except UnicodeDecodeError as exc:
+    assert (exc.encoding, exc.object, exc.start, exc.end, exc.reason) == \
+        ('charmap', b'a\x81', 1, 2, 'character maps to <undefined>')
+else:
+    raise AssertionError('should have raised UnicodeDecodeError')
+assert b'a\x81'.decode('cp1252', 'replace') == 'a\ufffd'
+assert b'a\x81'.decode('cp1252', 'ignore') == 'a'
+assert b'a\x81'.decode('ascii', 'replace') == 'a\ufffd'
+assert b'a\x81'.decode('ascii', 'surrogateescape') == 'a\udc81'
+
 # issue 1076
 assert 'abc'.isascii()
 assert not 'abç'.isascii()

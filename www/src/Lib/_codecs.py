@@ -15,21 +15,38 @@ def charmap_build(decoding_table):
 
 def charmap_decode(input, errors, decoding_table):
     res = ''
-    for car in input:
-        code = decoding_table[car]
-        if code is None:
-            raise UnicodeDecodeError(input)
-        res += code
+    for pos, byte in enumerate(input):
+        try:
+            char = decoding_table[byte]
+        except LookupError:
+            char = None
+        if char is None or char == '\ufffe':
+            # undefined in the table
+            if errors == 'ignore':
+                char = ''
+            elif errors == 'replace':
+                char = '\ufffd'
+            elif errors == 'backslashreplace':
+                char = f'\\x{byte:02x}'
+            elif errors == 'surrogateescape' and byte >= 128:
+                char = chr(0xdc00 + byte)
+            else:
+                raise UnicodeDecodeError('charmap', input, pos, pos + 1,
+                    'character maps to <undefined>')
+        elif isinstance(char, int):
+            char = chr(char)
+        res += char
     return res, len(input)
 
 def charmap_encode(input, errors, encoding_table):
-    t = []
-    for car in input:
-        code = encoding_table.get(car)
-        if code is None:
-            raise UnicodeEncodeError(input)
-        t.append(code)
-    return bytes(t), len(input)
+    # The keys of encoding_table are characters if it was created by
+    # charmap_build(), otherwise code points
+    def get_code(code_point):
+        return encoding_table.get(chr(code_point),
+            encoding_table.get(code_point))
+    # charmap_encode is in py_bytes.js
+    return (__BRYTHON__.charmap_encode(input, errors or "strict", get_code),
+        len(input))
 
 def decode(obj, encoding="utf-8", errors="strict"):
     """decode(obj, [encoding[,errors]]) -> object
